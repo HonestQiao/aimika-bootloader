@@ -199,7 +199,7 @@ GOTO 0x0818
 - OLED 为 SSD1309 128×64（I2C 地址 `0x3C`，复位 RC5 低脉冲），内置 5×7 点阵字模，显示两行文字 `AIMIKA BOOTLOADER` / `TYPE-C FLASH OK`，底部反显标签显示启动模式：`MODE BL`（经引导块启动）/ `MODE DIRECT`（直接启动）；
 - `detect_boot_mode()` 与固件相同：用内联汇编表读 `0x0008` 并比对引导块向量签名 `04 EF 04 F0`，整段比对写在汇编里以避免 XC8 对 `TABLAT` 生成恒相等比较；
 - `draw_badge()` 绘制反显标签（整段亮底 + 暗字，文字下移 1 行留顶部 1 px 亮边，水平居中）；
-- 主循环监听串口：收到 `R` 或 `r` 执行 `asm("RESET")` 回到引导块，用于下一次串口烧录；
+- 主循环监听串口：收到 `R` 或 `r` 执行 `asm("RESET")` 回到引导块，用于演示应用侧可选的 `RESET` 命令（应用不实现该命令时，按 AN1 同样可进入烧录）；
 - 帧缓冲 `fb[8][128]` 位于 RAM，整页通过 `i2c_write()` 发给 OLED。
 
 ### 2.4 实现要点与踩坑
@@ -211,7 +211,7 @@ GOTO 0x0818
 - **时基不用中断**：TMR6 溢出仅置标志，由主循环轮询，避免中断干扰 NVM 解锁。
 - **启动横幅不干扰握手**：横幅早于同步窗口输出，上位机在握手前先清空接收缓冲即可。
 - **macOS 串口缓冲处理**：`reset_input_buffer()` 会破坏 MCP2221 通信，`flash_app.py` 改用非破坏性的 `drain()` 读空缓冲。
-- **应用侧的 `RESET` 命令不是协议帧**：上位机先发送 ASCII `RESET\r\n` 触发应用软件复位回到引导块，再开始 250 ms 同步握手；因此应用需自行实现该命令或由用户按 AN1 复位键。
+- **应用侧的 `RESET` 命令是可选的**：该命令不是协议帧。应用不实现它也能烧录——按一下 AN1 硬件复位键回到引导块即可（`flash_app.py` 默认方式）；若应用实现了该命令（收到 ASCII `RESET\r\n` 后执行 `asm("RESET")`），可用 `flash_app.py --reset` 由上位机先发送它触发软件复位，再在 250 ms 窗口内同步握手。
 
 ---
 
@@ -268,14 +268,15 @@ GOTO 0x0818
 前提：引导块已烧入；SW2 拨上位 UART；Type-C 供电；Python 已安装 `pyserial`（`pip install pyserial`）。
 
 ```bash
-python3 flash_app.py --hex examples/hello_oled/hello_oled_app.hex   # 烧录示例
+python3 flash_app.py --hex examples/hello_oled/hello_oled_app.hex   # 烧录示例（按提示按 AN1）
 python3 flash_app.py --hex /path/to/custom_app.hex      # 指定应用 hex
 python3 flash_app.py --port COM3 --hex custom_app.hex   # Windows 指定串口号
+python3 flash_app.py --reset --hex custom_app.hex       # 应用已实现 RESET 命令时
 ```
 
 macOS 串口通常为 `/dev/cu.usbmodem14201`，Windows 为设备管理器中 MCP2221 对应的 `COMx`（脚本默认 `/dev/cu.usbmodem14201`）。不带参数运行 `flash_app.py` 会显示帮助，默认 hex 自动取 `examples/hello_oled/hello_oled_app.hex`。
 
-工具流程：通过应用 `RESET` 命令重启 → 在 250 ms 同步窗口内发送 8 字节同步序列 → 逐扇区发送 `0x0800` 起的 256 字节编程帧并表读回读校验 → 发送跳转命令运行应用。整片应用约 18 秒完成。
+工具流程：脚本循环发送 8 字节同步序列并提示用户按 AN1 复位键（60 秒内有效），命中引导块 250 ms 同步窗口后握手 → 逐扇区发送 `0x0800` 起的 256 字节编程帧并表读回读校验 → 发送跳转命令运行应用。整片应用约 18 秒完成。`RESET` 命令为可选项：不实现也能用 AN1 方式烧录；若应用已明确实现，可加 `--reset` 改为发送 ASCII `RESET` 重启。
 
 ### 3.6 启动验证
 
@@ -346,6 +347,8 @@ macOS 串口通常为 `/dev/cu.usbmodem14201`，Windows 为设备管理器中 MC
 | `--hex PATH` | 应用 hex 路径。默认：bootloader 仓库为 `examples/hello_oled/hello_oled_app.hex`；firmware 仓库为 `firmware/` 下最新的 `aimika_bridge_v*_app.hex` |
 | `--port DEV` | 串口设备，默认 `/dev/cu.usbmodem14201`；Windows 传 `COMx` |
 | `--baud N` | 波特率，默认 `115200` |
+| `--reset` | 应用已明确实现 `RESET` 命令时使用：发送 ASCII `RESET` 触发重启；默认等待按 AN1 复位键进入 |
+| `--an1-timeout N` | 等待按 AN1 复位键的秒数，默认 `60` |
 | `-h`, `--help` | 显示帮助并退出（0） |
 | 依赖 | Python 3 + `pyserial` |
 | 失败退出码 | 找不到 hex 或 hex 中没有应用区数据为 2；握手失败 / 烧录失败为 1 |
@@ -387,7 +390,7 @@ MPLAB X IDE 方式：File → Open Project 新建项目，Device 选 `PIC18F27Q1
 
 1. **编译选项**：统一使用 `-mcodeoffset=0x800 -mrom=0x0800-0x0FFF,0x1600-0x1FFFF`，可直接运行 `./build_app.sh <源码目录|main.c> [输出hex] [优化级别]`：传目录时自动查找其中的 `main.c`（没有会报错提醒），并以 `main.c` 所在目录为编译基准（工作目录与 `-I`），确保 `#include "xxx.h"` 等相对引用正常；输出默认放在 `main.c` 所在目录的 `<目录名>_app.hex`（如 `examples/hello_oled/hello_oled_app.hex`）。`-mcodeoffset=0x800` 使复位/中断入口位于 `0x0800 / 0x0808 / 0x0818`；`-mrom` 让链接器排除保留扇区 `0x1000–0x15FF`，对任意大小的应用均适用。不得用 `__at()` 或绝对 `psect` 占用 `0x0000–0x07FF`。
 2. **配置字**：与引导块保持一致，关键位 `LVP=ON`、`WRTB=ON`、`MCLRE=EXTMCLR`、`RSTOSC=HFINTOSC_64MHZ`，完整取值见 `src/bootloader.c` 顶部。
-3. **串口与复位**：EUSART1 @ RB7(TX)/RB6(RX)，115200 8N1；应用需提供 `RESET` 命令（执行 `asm("RESET")`）或由用户按 AN1 硬件复位键回到 `0x0000`；若运行时改过波特率，复位前需切回 115200。
+3. **串口与复位**：EUSART1 @ RB7(TX)/RB6(RX)，115200 8N1；回到 `0x0000` 随时可按 AN1 硬件复位键完成，应用无需实现 `RESET` 命令。`RESET` 命令为可选项：若实现（收到 ASCII `RESET` 后执行 `asm("RESET")`），可配合 `flash_app.py --reset` 免按键进入烧录；若运行时改过波特率，复位前需切回 115200。
 4. **交付自检**：map 文件中 `0x0000–0x07FF` 为空；hex 最早程序记录地址 `>= 0x0800`，且不含 `0x1000–0x15FF` 的程序记录；`CONFIG4`（`0x300006..7`）为 `FF FD`。
 5. **内联汇编表读要保存/恢复 `TBLPTR`**：若应用用 `TBLRD` 直接读 Flash（例如比对 `0x0008` 的引导块签名），返回前必须恢复 `TBLPTRU/TBLPTRH/TBLPTRL`。XC8 会把本工程的小常量表放进 `0x1600` 起的 `smallconst`，运行时只改写 `TBLPTRL`、沿用 `TBLPTRH` 基址；被内联汇编改掉后，后续字符串、字模、OLED 初始化序列都会读错（表现为花屏或只有几条横条）。`examples/hello_oled/main.c` 的 `detect_boot_mode()` 已按此处理。
 
@@ -410,9 +413,9 @@ python3 flash_app.py --hex examples/hello_oled/hello_oled_app.hex
 
 1. **改编译选项**：确保使用 `-mcodeoffset=0x800`，并排除 `0x0000–0x07FF` 与保留区 `0x1000–0x15FF`（推荐直接用 `./build_app.sh <源码目录>`，或按第 4.1 节自行配置）。
 2. **同步配置字**：复制 `src/bootloader.c` 顶部的 `#pragma config`（至少保证 `LVP`、`WRTB`、`MCLRE`、`RSTOSC` 一致）。
-3. **实现 `RESET` 命令**：在应用的串口命令解析中加入对 ASCII `RESET` 的识别，执行 `asm("RESET")`；同时保留 AN1 硬件复位作为兜底。若应用运行中改过波特率，复位前切回 115200。
+3. **（可选）实现 `RESET` 命令**：不实现也可正常烧录——按 AN1 硬件复位键即进入引导块。若希望免按键进入，可在应用串口命令解析中加入对 ASCII `RESET` 的识别，执行 `asm("RESET")`，随后用 `flash_app.py --reset` 烧录；若应用运行中改过波特率，复位前切回 115200。
 4. **检查产物**：按 3.9 节自检 map/hex（`0x0000–0x07FF` 为空、首地址 `>= 0x0800`、无 `0x1000–0x15FF` 记录、`CONFIG4 = FF FD`）。
-5. **上板验证**：`python3 flash_app.py --hex <你的 hex>` 烧录；成功后复位，确认引导块横幅与 250 ms 窗口不影响应用启动，再发 `RESET` 验证能重新进入烧录流程。
+5. **上板验证**：`python3 flash_app.py --hex <你的 hex>`，按提示按一下 AN1 完成烧录；成功后复位，确认引导块横幅与 250 ms 窗口不影响应用启动。若已实现 `RESET` 命令，可再用 `--reset` 验证免按键进入烧录流程。
 
 ### 4.4 烧录 firmware 的 `_app.hex` 作为应用
 
@@ -434,13 +437,13 @@ cd ../firmware && python3 flash_app.py
 
 协议细节见 [1.4 串口烧录协议](#14-串口烧录协议)，实现工具时注意：
 
-- **进入引导块**：先发 ASCII `RESET\r\n`（或硬件复位/重新上电），随后在 250 ms 窗口内持续发送 8 字节同步序列，直到收到 `ACK`；`flash_app.py` 约每 20–30 ms 重发一次，最多 12 次。
+- **进入引导块**：复位后在 250 ms 窗口内持续发送 8 字节同步序列，直到收到 `ACK`。复位可由用户按 AN1（`flash_app.py` 默认方式：循环发送同步序列，按住等待用户按 AN1，最长 60 秒），或由应用在收到 ASCII `RESET\r\n` 后执行 `asm("RESET")`（`flash_app.py --reset`）。
 - **先清缓冲**：板子复位后会先输出约 28 字节启动横幅，握手前应读空接收缓冲，且 macOS 上不要用 `reset_input_buffer()`（会破坏 MCP2221 通信），应循环读取丢弃。
 - **字节间隔**：引导块单字节接收超时约 10 ms，发送帧时应连续写完整帧，避免字节间停顿超时。
 - **CRC 范围**：CRC16-CCITT-FALSE 覆盖 `CMD + A32 + LEN + DATA`，高字节在前；错帧回 `15 01`。
 - **编程重试**：PROGRAM_SECTOR 按扇区幂等（先擦后写再回读），失败可重发同一帧；`flash_app.py` 每扇区最多重试 3 次。
 - **READ_SECTOR**：请求后直接读取 256 字节原始数据，没有帧头/CRC，需按固定长度读满。
-- **JUMP_APP**：收到 `ACK` 后应用启动；之后若要再次烧录，需重新走 `RESET → 同步` 流程。
+- **JUMP_APP**：收到 `ACK` 后应用启动；之后若要再次烧录，需重新走 `复位 → 同步` 流程（按 AN1 复位键，或应用实现了 `RESET` 命令时由上位机先发 ASCII `RESET\r\n`）。
 - **保留区**：上位机应按扇区跳过 `0x1000–0x15FF`，不发送该区间数据（即使发送，引导块也只回 ACK 不擦写）。
 
 ### 4.6 常见问题与排错
@@ -448,7 +451,8 @@ cd ../firmware && python3 flash_app.py
 | 现象 | 可能原因与处理 |
 | --- | --- |
 | 串口找不到设备 / 收不到启动横幅 | 检查 Type-C 线是否支持数据、MCP2221 驱动是否安装、SW2 是否拨上位 UART；按 AN1 复位后再观察；确认 115200 8N1 |
-| `flash_app.py` 提示“进入 bootloader 失败” | 板子未连上、SW2 未拨上位 UART、引导块未烧入，或当前应用未实现 `RESET` 命令；可先按 AN1 硬件复位后立刻重试 |
+| `flash_app.py` 提示等待 AN1 超时 | 60 秒内未检测到复位握手：检查板子是否连接、SW2 是否拨上位 UART、引导块是否烧入；确认已按一下 AN1。若应用实现了 `RESET` 命令，可改用 `--reset` |
+| `flash_app.py --reset` 提示“进入 bootloader 失败” | 应用未实现 `RESET` 命令时会出现：去掉 `--reset`（默认等待按 AN1），并检查 SW2 是否拨上位 UART |
 | 烧录到某扇区多次失败 | 检查供电与线缆稳定性；确认 hex 本身合法；观察返回的 NAK 原因码（`15 02` 多为地址未 256 对齐或 `< 0x0800`） |
 | 烧录返回 `15 03` | 写入后回读校验不一致，偶发可重试；更换 hex/检查是否在保留区或地址越界；仍失败可用 SNAP 重新整片烧录 |
 | `flash_app.py` 报“hex 中没有应用区数据” | 传入的是从 `0x0000` 起的 SNAP 版 hex（如 `aimika_bridge_v1.2.0.hex`），需改用 `_app.hex` 或自行用 `build_app.sh` 编译 |
